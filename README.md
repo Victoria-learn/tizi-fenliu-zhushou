@@ -48,3 +48,4 @@ python -m venv .venv
 ```
 
 构建结果为项目目录中的 `应用分流台.exe`。
+<img width="1492" height="1012" alt="image" src="https://github.com/user-attachments/assets/2302db30-4ca4-48dd-ba50-884e642f26fa" />
