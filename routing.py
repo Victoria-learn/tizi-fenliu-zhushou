@@ -18,6 +18,9 @@ ID = "windows-drop-routing"
 ENTRY = "SUB-RULE,(OR,((NETWORK,TCP),(NETWORK,UDP)))," + ID
 HEADER = "// Windows 应用分流台 / 1\nconst apps = "
 LABELS = {"direct": "直连", "proxy": "走代理", "tun": "仅 TUN 代理"}
+V4_NAME = "分流台 IPv4 直连"
+V4_PROXY = {"name": V4_NAME, "type": "direct", "ip-version": "ipv4", "udp": True}
+V4_LABEL = "兼容直连 · IPv4"
 LOAD = yaml.CSafeLoader
 DUMP = yaml.CSafeDumper
 
@@ -75,10 +78,51 @@ def saved(root=ROOT):
     if not text.startswith(HEADER): raise ValueError("覆写文件名称已被其他配置使用。")
     return json.loads(text[len(HEADER):].split(";\n",1)[0])
 
+def compatible(row):
+    return row["mode"] == "direct" and row.get("ipv4", False)
+
+def route_label(row):
+    return V4_LABEL if compatible(row) else LABELS[row["mode"]]
+
+def bypass_hosts(rows):
+    # These are exact destinations from a local diagnosis, never shared defaults.
+    return {host for row in rows if compatible(row) for host in row.get("bypass_hosts", [])}
+
+def bypass_loaded(rows, cfg):
+    tun = cfg.get("tun") or {}
+    return not tun.get("enable") or bypass_hosts(rows).issubset(tun.get("route-exclude-address") or [])
+
+def render_bypass(raw, old, new):
+    """Merge only the app's host routes into the active or Sparkle-owned TUN section."""
+    if not old and not new:
+        return raw
+    text = raw.decode("utf-8-sig")
+    nodes = yaml.compose(text, Loader=yaml.CBaseLoader).value
+    for i, (key, _) in enumerate(nodes):
+        if key.value != "tun":
+            continue
+        start = key.start_mark.index
+        end = nodes[i+1][0].start_mark.index if i+1 < len(nodes) else len(text)
+        tun = yaml.load(text[start:end], Loader=LOAD)["tun"] or {}
+        current = tun.get("route-exclude-address") or []
+        remaining = [item for item in current if item not in old - new]
+        updated = remaining + sorted(new.difference(remaining))
+        if updated == current:
+            return raw
+        tun["route-exclude-address"] = updated
+        return (text[:start] + dump({"tun": tun}) + text[end:]).encode()
+    return raw
+
 def make_rules(rows):
     result = []
     for row in rows:
         match = row["match"]
+        if compatible(row):
+            # No DNS lookup can turn a literal IPv6 destination into an IPv4 host.
+            # Fail public v6 promptly so dual-stack apps can retry their IPv4 targets.
+            result.append([f"AND,(({match}),(IP-CIDR6,2000::/3,no-resolve)),REJECT", "REJECT"])
+            result.append([match + "," + V4_NAME, V4_NAME])
+            continue
         if row["mode"] == "tun":
             result.append(["AND,((IN-TYPE,TUN),(" + match + "))," + row["group"],row["group"]])
         policy = row["group"] if row["mode"] == "proxy" else "DIRECT"
@@ -91,6 +135,11 @@ def script(rows):
               [r for r,_ in make_rules([row])]] for row in rows]
     return HEADER + json.dumps(rows,ensure_ascii=True) + ";\n" + """
 function main(config) {
+  const ipv4 = IPV4_OUTBOUND;
+  if (ipv4) {
+    config.proxies = config.proxies || [];
+    if (!config.proxies.some(p => p.name === ipv4.name)) config.proxies.push(ipv4);
+  }
   const available = new Set([...(config["proxy-groups"] || []), ...(config.proxies || [])].map(p => p.name));
   const blocks = BLOCKS;
   const routes = blocks.filter(([group]) => !group || available.has(group)).flatMap(([,rules]) => rules);
@@ -100,7 +149,8 @@ function main(config) {
   }
   return config;
 }
-""".replace("BLOCKS", json.dumps(items,ensure_ascii=True)).replace("KEY",json.dumps(ID)).replace("ENTRY",json.dumps(ENTRY))
+""".replace("IPV4_OUTBOUND", json.dumps(V4_PROXY if any(map(compatible, rows)) else None)
+            ).replace("BLOCKS", json.dumps(items,ensure_ascii=True)).replace("KEY",json.dumps(ID)).replace("ENTRY",json.dumps(ENTRY))
 
 def render(raw, rules):
     text = raw.decode("utf-8-sig")
@@ -108,11 +158,27 @@ def render(raw, rules):
     fields = doc.value
     replacements = []
     seen = set()
+    ipv4 = any(line.endswith("," + V4_NAME) for line in rules)
     for i,(key,node) in enumerate(fields):
-        if key.value not in ("rules","sub-rules"): continue
+        if key.value not in ("rules","sub-rules","proxies"): continue
         seen.add(key.value)
         end = fields[i+1][0].start_mark.index if i+1 < len(fields) else len(text)
-        if key.value == "rules":
+        if key.value == "proxies":
+            if not ipv4 and V4_NAME not in text[key.start_mark.index:end]:
+                continue
+            value = yaml.load(text[key.start_mark.index:end], Loader=LOAD)["proxies"] or []
+            existing = next((p for p in value if p.get("name") == V4_NAME), None)
+            if existing and existing != V4_PROXY:
+                if ipv4:
+                    raise ValueError("当前配置已有同名的 IPv4 出口，请先改名。")
+                continue
+            if ipv4 == bool(existing):
+                continue
+            if ipv4:
+                value.append(V4_PROXY)
+            else:
+                value.remove(V4_PROXY)
+        elif key.value == "rules":
             original = [item.value for item in node.value if item.value != ENTRY]
             value = ([ENTRY] if rules else []) + original
         else:
@@ -124,6 +190,7 @@ def render(raw, rules):
         text = text[:start] + replacement + text[end:]
     if "rules" not in seen and rules: text += "\n" + dump({"rules":[ENTRY]})
     if "sub-rules" not in seen and rules: text += "\n" + dump({"sub-rules":{ID:rules}})
+    if "proxies" not in seen and ipv4: text += "\n" + dump({"proxies":[V4_PROXY]})
     return text.encode("utf-8")
 
 def atomic(path, data):
@@ -135,8 +202,26 @@ def atomic(path, data):
             temp.close()
             Path(name).unlink(missing_ok=True)
             raise
-    try: os.replace(name,path)
-    finally: Path(name).unlink(missing_ok=True)
+    try:
+        os.replace(name,path)
+    except OSError as exc:
+        # Some Windows file systems return ERROR_INVALID_HANDLE for a rename
+        # even though writing to the original file is supported.
+        if getattr(exc, "winerror", None) != 6:
+            raise
+        previous = path.read_bytes() if path.exists() else None
+        try:
+            path.write_bytes(data)
+            if path.read_bytes() != data:
+                raise OSError("配置写入后校验失败。")
+        except OSError:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(previous)
+            raise
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 @contextlib.contextmanager
 def writer():
@@ -172,9 +257,14 @@ def change(updates, removals=(), root=ROOT, call=request):
     with writer():
         cfg, groups, system = status(call)
         validate_updates(updates,cfg,groups)
-        records = {r["match"].casefold(): r for r in saved(root)}
+        previous_rows = saved(root)
+        records = {r["match"].casefold(): r for r in previous_rows}
         for key in removals: records.pop(key.casefold(),None)
-        for row in updates: records[row["match"].casefold()] = row
+        for row in updates:
+            key = row["match"].casefold()
+            if "bypass_hosts" in records.get(key, {}) and "bypass_hosts" not in row:
+                row = dict(row, bypass_hosts=records[key]["bypass_hosts"])
+            records[key] = row
         rows = list(records.values())
         active = work_file(root)
         index_file = root/"override.yaml"
@@ -190,6 +280,14 @@ def change(updates, removals=(), root=ROOT, call=request):
         enabled = [row for row in rows if row["mode"]=="direct" or row["group"] in groups]
         rules = [r for r,_ in make_rules(enabled)]
         writes = {js:script(rows).encode(),index_file:dump(index).encode(),active:render(originals[active],rules)}
+        prior_hosts, hosts = bypass_hosts(previous_rows), bypass_hosts(rows)
+        if prior_hosts or hosts:
+            # Sparkle merges mihomo.yaml after global scripts, overriding arrays
+            # set by JS. Keep both the generated profile and its source in sync.
+            settings = root / "mihomo.yaml"
+            originals[settings] = settings.read_bytes()
+            writes[settings] = render_bypass(originals[settings], prior_hosts, hosts)
+            writes[active] = render_bypass(writes[active], prior_hosts, hosts)
         changed = []
         reload_attempted = False
         try:
@@ -204,6 +302,15 @@ def change(updates, removals=(), root=ROOT, call=request):
             live = call("GET","/rules").get("rules",[])
             present = bool(live and live[0].get("proxy")==ID)
             if bool(rules) != present: raise RuntimeError("内核回读与预期规则不一致。")
+            if any(map(compatible, enabled)):
+                outbound = call("GET", "/proxies")["proxies"].get(V4_NAME, {})
+                if outbound.get("type", "").lower() != "direct":
+                    raise RuntimeError("内核未加载 IPv4 直连出口。")
+            if prior_hosts or hosts:
+                after = call("GET", "/configs")
+                tun = after.get("tun") or {}
+                if not bypass_loaded(rows, after) or ((cfg.get("tun") or {}).get("enable") and not tun.get("enable")):
+                    raise RuntimeError("内核未确认虚拟网卡的直连地址。")
         except Exception:
             for path in reversed(changed):
                 if path.read_bytes() != writes[path]: continue

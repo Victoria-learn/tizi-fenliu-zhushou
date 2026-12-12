@@ -91,7 +91,7 @@ def run(name,exe,old_schema=False):
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder)
         app_port=free_port()
-        cfg={"mode":"rule","mixed-port":app_port,"external-controller":"127.0.0.1:"+str(free_port()),
+        cfg={"mode":"rule","port":app_port,"external-controller":"127.0.0.1:"+str(free_port()),
              "secret":"local-test","find-process-mode":"always","rules":["DOMAIN,example.org,DIRECT","MATCH,DIRECT"],
              "proxy-groups":[{"type":"select","name":"Test policy","proxies":["REJECT"]}]}
         if name==REV: cfg["external-controller-pipe"]=r"\\.\pipe\verge-mihomo-qa-"+str(os.getpid())

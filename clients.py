@@ -257,7 +257,8 @@ class Client:
             rows=rt.saved(self.root)
             cfg,groups,system=rt.status()
             live=rt.request("GET","/rules")["rules"][:1] if rows else []
-            return rows,cfg,groups,system,not rows or bool(live and live[0]["proxy"]==rt.ID),""
+            loaded = not rows or bool(live and live[0]["proxy"] == rt.ID and rt.bypass_loaded(rows, cfg))
+            return rows,cfg,groups,system,loaded,""
         scope,path,_=self.context()
         self.view_scope=scope
         state=self.state(scope)

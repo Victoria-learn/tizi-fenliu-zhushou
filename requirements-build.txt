@@ -1,5 +1,7 @@
 pyinstaller==6.22.3
-tkinterdnd2==0.7.0
+PySide6-Essentials==6.12.1
+moderngl==5.13.0
+glcontext==3.2.0
 pywin32==312
 PyYAML==6.0.4
 psutil==7.2.2
